@@ -1,4 +1,4 @@
-"""Native Qwen2.5-VL + frozen SAM2, with response-token-only policy updates."""
+"""Native Qwen-VL + frozen specialist, with response-token-only policy updates."""
 from pathlib import Path
 
 import numpy as np
@@ -186,17 +186,23 @@ class NativeActor:
     def __init__(self, checkpoint, max_response=1300, rank=16, sampling_micro_batch=1, adapter=None):
         import torch
         from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
-        from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+        from transformers import (AutoConfig, AutoProcessor, BitsAndBytesConfig,
+                                  Qwen2_5_VLForConditionalGeneration, Qwen3VLForConditionalGeneration)
         if not Path(checkpoint).is_dir():
-            raise ValueError("A local native Qwen2.5-VL checkpoint is required")
+            raise ValueError("A local visual controller checkpoint is required")
         self.torch, self.max_response = torch, max_response
         if type(sampling_micro_batch) is not int or not 1 <= sampling_micro_batch <= 4:
             raise ValueError('Sampling micro-batch must be an integer in [1,4]')
         self.sampling_micro_batch = sampling_micro_batch
         self.processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True,
                                                        min_pixels=SIZE*SIZE, max_pixels=SIZE*SIZE)
-        base = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            checkpoint, local_files_only=True, torch_dtype=torch.bfloat16,
+        kind = AutoConfig.from_pretrained(checkpoint, local_files_only=True).model_type
+        cls = {"qwen3_vl": Qwen3VLForConditionalGeneration,
+               "qwen2_5_vl": Qwen2_5_VLForConditionalGeneration}.get(kind)
+        if cls is None:
+            raise ValueError("Expected Qwen3-VL or a legacy Qwen2.5-VL controller")
+        base = cls.from_pretrained(
+            checkpoint, local_files_only=True, dtype=torch.bfloat16,
             quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                 bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True),
             device_map={"": 0}, attn_implementation="sdpa")

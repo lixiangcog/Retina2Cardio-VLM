@@ -1,4 +1,4 @@
-"""Reusable frozen-feature fusion head; no split/CV/test/threshold-search code."""
+"""Legacy SVC baseline only. The VL episode uses its own final screening_probability."""
 import numpy as np
 
 

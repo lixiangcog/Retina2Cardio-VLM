@@ -9,10 +9,10 @@ def validate(row):
     if set(row) != {'id', 'views', 'clinical', 'biomarker_evidence', 'prompt'}:
         raise ValueError('Unexpected input fields, including supervision or copied reports')
     views = row['views']
-    if len(views) != 4 or tuple(v['role'] for v in views) != ROLES:
-        raise ValueError('Exactly CFP, DCP, SCP, RPCP in that order are required')
-    if len({v['sha256'] for v in views}) != 4:
-        raise ValueError('Four distinct source images required')
+    if tuple(v['role'] for v in views) not in (ROLES, ROLES[:1], ROLES[1:]):
+        raise ValueError('Expected CFP and/or DCP, SCP, RPCP in that order')
+    if len({v['sha256'] for v in views}) != len(views):
+        raise ValueError('Distinct source images required')
     for v in views:
         if set(v) != {'path', 'modality', 'sha256', 'role'}:
             raise ValueError('Unexpected view schema')

@@ -1,7 +1,6 @@
-"""Actual BF16 text Qwen3 + ordered RETFound policy, no diagnosis prefill."""
+"""Legacy text-Qwen3 checkpoint reader. Use vl.VLPolicy for Qwen3-VL."""
 import json
 from pathlib import Path
-from retina2cardio.inputs import VERSION
 from retina2cardio.evidence import policy_prompt, sha_file
 
 

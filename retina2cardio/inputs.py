@@ -1,13 +1,13 @@
-"""Complete four-image samples OR real CFP + layer-unknown OCTA samples."""
+"""Retinal views for full, single-modality or legacy unknown-layer inputs."""
 import json
-from .layered import validate as validate_four, source_key
+from .layered import validate as validate_four, source_key as source_key
 
 VERSION='available_retinal_views_v52'
 
 
 def validate(row):
     roles=[v.get('role') for v in row['views']]
-    if roles==['CFP','DCP','SCP','RPCP']:
+    if roles in (['CFP','DCP','SCP','RPCP'], ['CFP'], ['DCP','SCP','RPCP']):
         validate_four(row);return
     if set(row)!={'id','views','clinical','biomarker_evidence','prompt'} or roles!=['CFP','OCTA_UNKNOWN']:
         raise ValueError('Require four confirmed historical roles or CFP + one layer-unknown OCTA')

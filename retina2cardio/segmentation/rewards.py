@@ -11,7 +11,7 @@ import numpy as np
 
 SIZE = 840
 TASKS = ("TG", "MC", "AUX")
-TARGET_MODES = {'vessel_geometry_v1': 'retinal_vessels', 'faz_geometry_v1': 'faz'}
+TARGET_MODES = {'vessel_geometry_v1': 'retinal_vessels', 'faz_geometry_v1': 'faz', 'disc_geometry_v1': 'optic_disc'}
 MODES = tuple(TARGET_MODES)
 
 
@@ -116,8 +116,8 @@ def delta_reward(delta):
 def _point_reward(point, region):
     if point is None or not region[point[1], point[0]]:
         return 0.0
-    import cv2
-    _, components = cv2.connectedComponents(region.astype(np.uint8), connectivity=8)
+    from scipy.ndimage import label
+    components, _ = label(region, np.ones((3, 3)))
     component = components == components[point[1], point[0]]
     y, x = np.nonzero(component)
     distance = math.hypot(point[0]-float(x.mean()), point[1]-float(y.mean()))
@@ -158,7 +158,7 @@ def score(response, task, gold, mode, *, current=None, sam=None):
         elif task == "MC":
             kind = action_case(action)
             updated = current if kind == "terminate" else sam(action)
-            before, after = mask_iou(current, gold, mode), mask_iou(updated, gold, mode)
+            after = mask_iou(updated, gold, mode)
             result["sam_iou"] = after
             if mode in TARGET_MODES:
                 from .target_rewards import geometry_quality

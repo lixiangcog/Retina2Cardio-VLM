@@ -1,2 +1,2 @@
-"""Retina2Cardio method implementation. No cohorts or experiment runners."""
-__version__="0.1.0"
+"""Retina2Cardio-VLM research implementation."""
+__version__ = "0.2.0"

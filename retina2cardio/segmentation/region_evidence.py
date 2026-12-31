@@ -1,5 +1,7 @@
 import numpy as np
 
+TARGET_MODALITY = {"optic_disc": "CFP", "faz": "OCTA"}
+
 def region_gate(mask):
     if mask.dtype != bool or mask.ndim != 2:
         raise ValueError('Boolean two-dimensional region mask required')

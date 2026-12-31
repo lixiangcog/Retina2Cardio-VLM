@@ -247,3 +247,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local research inputs and checkpoints
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.npy
+*.npz
+*.jsonl
+episode.json
+measurement.json
+private/
