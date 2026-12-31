@@ -11,6 +11,7 @@ from PIL import Image
 from .alignment import AlignmentModel, load_backbone
 from .evidence import sha_file
 from .training import report_sft_step
+from .preprocess import correct
 from .vl import PREPROCESS, VLPolicy
 
 
@@ -29,15 +30,24 @@ def align(args, rows):
     if len({r["sha256"] for r in rows}) != len(rows):
         raise ValueError("Duplicate image in alignment manifest")
     x = torch.tensor(
-        [[float("nan") if v is None else v for v in r["values"]] for r in rows], dtype=torch.float32
+        [[float("nan") if v is None else v for v in r["values"]] for r in rows],
+        dtype=torch.float32,
     )
-    if x.ndim != 2 or torch.isinf(x).any() or x.isnan().all(dim=0).any() or x.isnan().all(dim=1).any():
+    if (
+        x.ndim != 2
+        or torch.isinf(x).any()
+        or x.isnan().all(dim=0).any()
+        or x.isnan().all(dim=1).any()
+    ):
         raise ValueError("Invalid or missing descriptor vector/column")
     x = x - x.nanmean(dim=0)
     x = x / x.square().nanmean(dim=0).sqrt().clamp_min(1e-6)
     encoder = load_backbone(args.cfp, aligned=False)
     model = AlignmentModel(encoder, x.shape[1]).cuda().train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    probe = encoder.patch_embed.proj.weight
+    initial = probe.detach().clone()
+    steps = 0
     order = list(range(len(rows)))
     for epoch in range(args.epochs or 50):
         random.shuffle(order)
@@ -53,28 +63,44 @@ def align(args, rows):
                 ):
                     raise ValueError("OCTA source mismatch")
                 with Image.open(path) as im:
+                    if getattr(args, "preprocessing", None):
+                        im = correct(im, row["role"], args.preprocessing)
                     images.append(PREPROCESS(im.convert("RGB")))
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 loss = model(torch.stack(images).cuda(), x[ids].cuda())
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            if norm <= 0:
+                raise ValueError("Alignment had zero gradient")
+            steps += 1
             optimizer.step()
         print(f"Alignment epoch {epoch + 1}, last loss {loss.item():.4f}", flush=True)
+    if torch.equal(initial, probe.detach()):
+        raise ValueError("OCTA patch embedding did not change")
     model.export(args.output)
+    return dict(
+        steps=steps,
+        patch_embedding_changed=True,
+        final_batch_loss=float(loss.detach()),
+        final_gradient_norm=float(norm),
+    )
 
 
-def sft(args, rows):
+def sft(args, rows, policy_class=VLPolicy):
     if not args.base or not args.octa:
         raise ValueError("SFT requires --base and --octa")
-    policy = VLPolicy(args.base, args.cfp, args.octa, args.image_root, train=True, nf4=args.nf4)
+    policy = policy_class(args.base, args.cfp, args.octa, args.image_root, train=True, nf4=args.nf4)
+    policy.preprocessing = getattr(args, "preprocessing", None)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=2e-5)
+    receipts = []
     for epoch in range(args.epochs or 5):
         random.shuffle(rows)
         for row in rows:
-            report_sft_step(policy, optimizer, row["request"], row["episode"])
+            receipts.append(report_sft_step(policy, optimizer, row["request"], row["episode"]))
         print(f"Supervised epoch {epoch + 1}", flush=True)
     policy.save(args.output)
+    return receipts
 
 
 def main():

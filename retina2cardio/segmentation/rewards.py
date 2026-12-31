@@ -36,7 +36,11 @@ def parse_action(response, task, size=SIZE):
     tags = re.fullmatch(r"\s*<think>[^<>]*</think>\s*<answer>(.*?)</answer>\s*",
                         response, flags=re.S)
     fmt = float(tags is not None)
-    body = tags.group(1).strip() if tags else response.strip()
+    # The tag bonus and action validity are independent. A single final
+    # answer can earn action credit without the required reasoning tags.
+    # Inference still requires both components and never repairs coordinates.
+    answer = tags or re.fullmatch(r"[^<>{}]*<answer>([^<>]*)</answer>\s*", response, flags=re.S)
+    body = answer.group(1).strip() if answer else response.strip()
     try:
         a = json.loads(body, object_pairs_hook=_unique_object,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Nonfinite JSON")))

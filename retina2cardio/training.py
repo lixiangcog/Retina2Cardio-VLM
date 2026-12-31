@@ -5,7 +5,7 @@ No data construction, dataset readers, folds, test selection, or experiment loop
 
 import json
 
-from .evidence import sha_file, source_key, validate_action, validate_report
+from .evidence import bind_action, decode, sha_file, source_key, validate_action, validate_report
 from .report_rewards import report_reward
 from .segmentation.optimization import advantages, clipped_loss
 
@@ -21,8 +21,8 @@ def _update(parameters, optimizer, losses):
             raise ValueError("Nonfinite training loss")
         loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
-    if not torch.isfinite(norm):
-        raise ValueError("Nonfinite gradient")
+    if not torch.isfinite(norm) or norm <= 0:
+        raise ValueError("Nonfinite or zero gradient")
     optimizer.step()
     changed = sum(not torch.equal(p.detach().cpu(), b) for p, b in zip(parameters, before))
     if not changed:
@@ -34,8 +34,16 @@ def report_sft_step(policy, optimizer, row, episode, weight=1.0):
     """Supervise actual action/return/report turns; segmentation stays frozen."""
     if weight <= 0:
         raise ValueError("Positive weighting required")
-    if episode["input_source_key"] != source_key(row) or episode.get("synthetic_fixture", False):
+    if episode["input_source_key"] != source_key(row) or episode.get(
+        "synthetic_fixture", False
+    ) != getattr(policy, "synthetic_fixture", False):
         raise ValueError("Real matching teacher episode required")
+    if (
+        episode.get("report_error")
+        or episode.get("invalid_actions")
+        or any(t.get("error") or t.get("truncated") for t in episode["turns"])
+    ):
+        raise ValueError("Invalid or truncated teacher episode")
     validate_report(episode["report"], episode["evidence"])
     turns = episode["turns"]
     if not turns or turns[-1]["stage"] != "report":
@@ -50,8 +58,9 @@ def report_sft_step(policy, optimizer, row, episode, weight=1.0):
             raise ValueError("Unbound draft")
         if turn["state"].get("evidence") != seen:
             raise ValueError("Future/unexecuted teacher evidence")
-        response = json.loads(turn["raw"])
+        response = decode(turn["raw"])
         if turn["stage"] == "plan":
+            response = bind_action(response, row)
             validate_action(response, row, seen)
             if response["action"] == "acquire":
                 evidence = episode["evidence"][len(seen)]
@@ -85,7 +94,8 @@ def report_sft_step(policy, optimizer, row, episode, weight=1.0):
     if seen != episode["evidence"]:
         raise ValueError("Unexecuted evidence")
     losses = (
-        -policy.logp(t["stage"], row, t["state"], t["raw"]).mean() * weight / len(turns) for t in turns
+        -policy.logp(t["stage"], row, t["state"], t["raw"]).mean() * weight / len(turns)
+        for t in turns
     )
     params = (
         policy.parameters()
@@ -96,7 +106,16 @@ def report_sft_step(policy, optimizer, row, episode, weight=1.0):
 
 
 def report_grpo_step(
-    policy, optimizer, row, episodes, target, train_keys, *, objective, reviews=None, **weights
+    policy,
+    optimizer,
+    row,
+    episodes,
+    target,
+    train_keys,
+    *,
+    objective,
+    reviews=None,
+    **weights,
 ):
     """One on-policy group. Supply frozen judge outputs separately for S5."""
     import torch
@@ -115,13 +134,23 @@ def report_grpo_step(
     ]
     rewards = [d["total"] for d in details]
     adv = advantages(rewards, [0] * 8)
+    if len(set(rewards)) == 1 or not adv.any():
+        return dict(
+            changed_parameter_tensors=0,
+            skipped="constant_reward",
+            rewards=rewards,
+            reward_details=details,
+            objective=objective,
+        )
     cached = []
     with torch.no_grad():
         for ep in episodes:
             pairs = []
             for t in ep["turns"]:
                 old = (
-                    policy.logp(t["stage"], row, t["state"], t["raw"], t["response_ids"]).detach().cpu()
+                    policy.logp(t["stage"], row, t["state"], t["raw"], t["response_ids"])
+                    .detach()
+                    .cpu()
                 )
                 policy.model.set_adapter("reference")
                 try:
@@ -164,11 +193,19 @@ def segmentation_grpo_step(actor, optimizer, prompt_groups):
     for group, batch in enumerate(prompt_groups):
         if len(batch["responses"]) != 8 or len(batch["rewards"]) != 8:
             raise ValueError("Eight response/reward pairs required")
+        effective = [
+            0.0 if item["truncated"] else reward
+            for item, reward in zip(batch["responses"], batch["rewards"])
+        ]
+        if len(set(effective)) == 1:
+            continue
         for item, reward in zip(batch["responses"], batch["rewards"]):
             old, ref = actor.old_and_ref(batch["inputs"], item["ids"])
             rollouts.append((batch["inputs"], item["ids"], old, ref))
             rewards.append(0.0 if item["truncated"] else reward)
             groups.append(group)
+    if not rollouts:
+        return dict(changed_parameter_tensors=0, skipped="constant_reward")
     adv = advantages(rewards, groups)
 
     def losses():
@@ -178,11 +215,13 @@ def segmentation_grpo_step(actor, optimizer, prompt_groups):
             yield loss / len(rollouts)
 
     return dict(
-        _update(actor.parameters, optimizer, losses()), CAD_model_updated=False, specialist_updated=False
+        _update(actor.parameters, optimizer, losses()),
+        CAD_model_updated=False,
+        specialist_updated=False,
     )
 
 
-def sample_report_group(policy, row, backend, output, tools):
+def sample_report_group(policy, row, backend, output, tools, max_calls=3):
     """Collect eight independent episodes before any labels or judge reviews are read."""
     from pathlib import Path
 
@@ -191,5 +230,13 @@ def sample_report_group(policy, row, backend, output, tools):
     if not policy.sampling:
         raise ValueError("Enable sampling for GRPO")
     return [
-        run_episode(row, policy, backend, Path(output) / f"rollout_{i}", tools=tools) for i in range(8)
+        run_episode(
+            row,
+            policy,
+            backend,
+            Path(output) / f"rollout_{i}",
+            tools=tools,
+            max_calls=max_calls,
+        )
+        for i in range(8)
     ]

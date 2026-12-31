@@ -56,6 +56,12 @@ class SpecialistBackend:
 
             return from_vessel_export(action, review, src, output, entry["profile"])
         if key not in self.instances:
+            # Do not keep a separate 8B actor resident for every target.
+            if self.instances:
+                import gc
+
+                self.instances.clear()
+                gc.collect()
             from types import SimpleNamespace
 
             from retina2cardio.segmentation.runtime import (
@@ -68,8 +74,18 @@ class SpecialistBackend:
             ck = Path(entry["policy_checkpoint"])
             update = json.loads((ck / "update_receipt.json").read_text())
             run = json.loads((ck.parent / "run.json").read_text())
-            if update.get("changed_parameter_tensors", 0) <= 0 or run["args"]["tool_profile"] != profile:
+            if (
+                update.get("changed_parameter_tensors", 0) <= 0
+                or run["args"]["tool_profile"] != profile
+            ):
                 raise ValueError("Trained target-specific GRPO policy required")
+            if update.get("adapter_sha256") and (
+                update["adapter_sha256"] != sha_file(ck / "adapter_model.safetensors")
+                or Path(entry["actor"]).resolve() != Path(run["args"]["actor"]).resolve()
+            ):
+                raise ValueError("Controller checkpoint or base changed")
+            if run["args"].get("synthetic_fixture"):
+                raise ValueError("Synthetic controller cannot be promoted")
             if run["prompt_contract"] != PROMPT_CONTRACT:
                 raise ValueError("Policy/prompt mismatch requires reevaluation")
             # Require an explicit public-only promotion receipt, never CAD score-based selection.
@@ -84,6 +100,14 @@ class SpecialistBackend:
             evidence_path = Path(promotion["public_validation_receipt"])
             if sha_file(evidence_path) != promotion["public_validation_sha256"]:
                 raise ValueError("Public validation receipt changed")
+            if update.get("adapter_sha256"):
+                validation = json.loads(evidence_path.read_text())
+                if (
+                    validation.get("passed") is not True
+                    or validation.get("adapter_sha256") != update["adapter_sha256"]
+                    or validation.get("target") != action["target"]
+                ):
+                    raise ValueError("Validation receipt does not cover this adapter")
             tool = create_tool(
                 SimpleNamespace(
                     tool_profile=profile,
@@ -96,7 +120,11 @@ class SpecialistBackend:
             if tool.provenance != run["mask_tool"]:
                 raise ValueError("Frozen specialist differs from policy training")
             actor = NativeActor(entry["actor"], adapter=str(ck))
-            self.instances[key] = (actor, tool, sha_file(ck / "adapter_model.safetensors"))
+            self.instances[key] = (
+                actor,
+                tool,
+                sha_file(ck / "adapter_model.safetensors"),
+            )
         actor, tool, adapter_sha = self.instances[key]
         from retina2cardio.segmentation.episode import (
             run_octa_source_episode,
@@ -138,14 +166,26 @@ class SpecialistBackend:
                 raise ValueError("Field-of-view mask changed")
             with Image.open(path) as image:
                 field = (
-                    np.asarray(image.convert("L").resize(mask.shape[::-1], Image.Resampling.NEAREST)) > 0
+                    np.asarray(
+                        image.convert("L").resize(mask.shape[::-1], Image.Resampling.NEAREST)
+                    )
+                    > 0
                 )
         scan = review.get("scan_mm") if review.get("full_scan_verified") is True else None
         provenance = dict(
-            tool.provenance, agent_adapter_sha256=adapter_sha, qc_receipt_sha256=qc["receipt_sha256"]
+            tool.provenance,
+            agent_adapter_sha256=adapter_sha,
+            qc_receipt_sha256=qc["receipt_sha256"],
         )
         result = measure(
-            action, mask, status, trace, provenance, output, valid_field=field, scan_mm=scan
+            action,
+            mask,
+            status,
+            trace,
+            provenance,
+            output,
+            valid_field=field,
+            scan_mm=scan,
         )
         dump(Path(output) / "controller_actions.json", actions)
         result["actions_receipt_sha256"] = sha_file(Path(output) / "controller_actions.json")

@@ -7,7 +7,7 @@
 - `ADAPTER` is a directory containing the PEFT adapter config, adapter weights and matching `retinal_bridge.pt`. Keep it paired with the encoders used in training. The previous text-Qwen3 adapter cannot be substituted.
 - `REGISTRY` is a private JSON file describing the available tools and source checks. Use a fresh output directory per run. Keep image paths, receipts and episode outputs private.
 
-The report decoder consumes external retinal embeddings in view order, with explicit role tokens. The frozen encoders produce 196 patches per 224 × 224 view. Independent CFP and OCTA projectors map them to the decoder width. The native vision pathway is used by the separate visual controller. Supply quality-controlled, preprocessed images. The loader resizes and normalizes them. Pairing, artifact correction and the participant split happen upstream.
+The report decoder consumes external retinal embeddings in view order, with explicit role tokens. The frozen encoders produce 196 patches per 224 × 224 view. Independent CFP and OCTA projectors map them to the decoder width. The native vision pathway is used by the separate visual controller. Confirm participant, visit, eye and layer assignments before use. The workflow accepts raw or preprocessed images. All specialist calls use the original files. The program binds a selected role to the single supplied source hash and rejects conflicting hashes.
 
 The default report path uses one GPU in BF16. Select physical devices with `--report-gpus 0 --tool-gpu 1`. The tools can share the report GPU if memory permits. With bitsandbytes installed, `--nf4` enables a reduced-memory test or training run. Record this setting with the checkpoint.
 
@@ -24,7 +24,44 @@ PYTHONPATH="$OCTA_GRAPH_ROOT:$PYTHONPATH" python tests/check_graph.py
 
 These checks cover execution, not disease discrimination or clinical report quality.
 
-## Training
+## Complete workflow
+
+Run `python -m retina2cardio.workflow study.json` from a stable working directory. Keep the files and receipts in place. This example uses the S6 objective. Set the budget, number of GRPO epochs and threshold before evaluation.
+
+```json
+{
+  "base": "weights/qwen3-vl", "cfp": "weights/retfound.pth",
+  "image_root": "private/images", "registry": "private/registry.json",
+  "images": "private/images.jsonl", "supervision": "private/train.jsonl",
+  "test_labels": "private/test.jsonl", "output": "runs/study",
+  "preprocessing": {"median": 3, "reflection": 245, "clip": 2.0},
+  "align_epochs": 50, "sft_epochs": 5, "grpo_epochs": 1,
+  "objective": "s6", "budget": 3, "threshold": 0.5, "seed": 0, "nf4": false
+}
+```
+
+The preprocessing parameters are explicit implementation choices. Use JSON null for preprocessed views. Raw CFP uses median filtering, bright-pixel inpainting, gray-world balancing and green-channel CLAHE. OCTA uses median filtering and intensity normalization. Both paths then resize, scale and standardize. The adapter stores the settings.
+
+1. Each imaging line contains only `participant_id`, `eye` (L/R), `split` (train/test) and `paths` (role to relative filename). Supply one case per participant. The loader rejects duplicate IDs and identical decoded pixels across views. For each row compute `input_source_key` with `retina2cardio.evidence.source_key(retina2cardio.request.build_request(root, paths))`. Image headers and eye assignments still need independent review.
+2. The two supervision files both contain `participant_id`, `input_source_key`, `split` and integer `label` (0 or 1). Training also needs `reviewed: true`, a `draft` string, ordered `actions` and a final `report` object. Use the action and report schemas in [the registry example](tests/test_registry.py). Include an explicit finish action when stopping before the budget and tools are available. All teacher actions are replayed and the measurements must match the reviewed claims. For S6 include `questions` as a fixed list of source-bound acquisition actions. For S5 include `reference` on each training row and add `success_weight`, `diversity_weight` and `judge` with local `checkpoint` and Transformers `device_map` to the config. Reserve sufficient separate memory for the 30B judge.
+3. Each training OCTA layer needs a QC-approved vessel prediction. The workflow derives density, median positive distance and skeleton length over the diagonal on a common mask. It adds FAZ area in mm² only if calibrated measurements exist. The same train-only encoder export feeds SFT and GRPO. Groups with constant reward are recorded and skipped. A run with zero updates fails.
+4. Reload the final adapter and generate all held-out episodes before opening the labels. A missing, mismatched, malformed or truncated prediction stops scoring. The run writes `predictions.csv`, `metrics.json` and `complete.json`. Run `python -m retina2cardio.verify runs/study` to check the saved artifacts, action receipts, masks and checkpoint hashes, then recompute the group rewards and held-out metrics.
+5. Evaluate a separate CFP-only or multimodal cohort with `python -m retina2cardio.external runs/study ROOT IMAGES REGISTRY LABELS OUTPUT`. Mark the new records as test and keep participant IDs unique across both cohorts. The command checks the original split and reuses the final model and threshold.
+
+### Synthetic GPU checks
+
+```bash
+python tests/chain_gpu.py --base "$BASE" --cfp "$CFP" --work runs/phantoms
+python -m retina2cardio.verify runs/phantoms/output
+python tests/free_gpu.py runs/phantoms
+python tests/free_gpu.py runs/phantoms --question
+python tests/controller_gpu.py --actor "$BASE" --cfp_runtime "$RETSAM_RUNTIME" --work runs/control
+python tests/controller_reload.py runs/control runs/control/reload
+```
+
+The first test uses three synthetic cases, stripe masks and real models. It trains one epoch of alignment and full-text SFT. For the eight GRPO samples and two held-out predictions it samples or selects model logits on a restricted menu and renders structured JSON. The independent free-generation test uses the reloaded adapter without that menu and fails if the output violates the contract. It may stop without calling a tool. Adding `--question` provides a single full-field SCP request, a JSON template and a neutral screening field for the phantom. The model must emit the action and fill in the returned number and citation in both the structured claim and report. This tests tool use and quotation only. Both free runs can fail with a lightly trained adapter. Controller tests use native sampling, synthetic annotations and frozen RetSAM. These short tests produce no clinical performance estimates. Keep all test artifacts separate from study weights.
+
+## Standalone training stages
 
 Use de-identified records and partition participants before sampling views. All manifest lines must have `"split": "train"`. Use one JSON object per line.
 
@@ -50,6 +87,12 @@ Two reward specifications use different meanings for the tool and consistency te
 
 The visual controller has its own optimizer. Use `segmentation.rewards.score` with an independently reset specialist for each action. Target grounding compares boxes and real masks. Correction measures quality change, point cost and the joint IoU/geometry stop criterion. Auxiliary scoring checks missed and extra regions. Feed groups of eight to `training.segmentation_grpo_step`, using 16 prompt groups per batch and learning rate 1e-6 (2e-5 for FAZ). Reference masks stay on the reward side.
 
+### Visual controller
+
+Use `python -m retina2cardio.controller controller.json` for each target. Supply `actor`, `output`, `tool_profile`, the profile's runtime paths and a `manifest` in the config. Each JSONL record has exactly `image`, `image_sha256`, `mask`, `mask_sha256`, `target`, `split` and `task`. Use verified independent binary annotations in the native image grid, split train and tasks TG, MC and AUX. The controller samples eight responses per prompt. The default batch is 16 prompt groups with a possible smaller final batch. An independently parseable action can earn task reward even if its format score is incomplete. Inference requires the complete format.
+
+For a public holdout set, supply one record per source with split public_validation and task episode. Choose both acceptance and mean quality thresholds independently of CAD data. Run `python -m retina2cardio.validate_controller CHECKPOINT MANIFEST OUTPUT --min-acceptance A --min-quality Q`. Unaccepted masks contribute zero. The registry checks the promotion receipt, public validation digest, controller adapter and specialist provenance. The synthetic test checkpoint is ineligible.
+
 ## Specialists and provenance
 
 The registry maps `tools` keys such as `CFP:optic_disc`, `CFP:retinal_vessels`, `OCTA:retinal_vessels` and `OCTA:faz` to entries with a `profile` and a `source_qc` mapping. Each image SHA-256 maps to `eligible`, `receipt` and `receipt_sha256`. The receipt contains a `reviews` array binding each approved target to its source. See [the tested example](tests/test_registry.py).
@@ -61,3 +104,10 @@ The registry maps `tools` keys such as `CFP:optic_disc`, `CFP:retinal_vessels`, 
 ## Held-out evaluation
 
 Use one row per participant, with columns `participant_id,label,screening_probability`. Keep labels outside inference and fix the decision threshold in advance. For example, if the prespecified threshold was 0.5, run `python -m retina2cardio.evaluate predictions.csv --threshold 0.5`. The command returns the confusion matrix and seven metrics without intermediate rounding. It does not resample patients or estimate confidence intervals.
+
+
+## Report evaluation
+
+Install `pip install -e '.[evaluation]'` and run `python -m retina2cardio.review RUN MANIFEST OUTPUT --bert MODEL --layers N` with a local BERT checkpoint. Each JSONL row pairs `participant_id`, `input_source_key`, `report_sha256` (UTF-8 report string) and an independent `reference`. Include all test cases. ROUGE-L is LCS F1 over case-folded alphanumeric words and individual Han characters. BERTScore uses F1 without IDF or baseline rescaling. Overlength reports fail explicitly.
+
+For a clinician-reviewed subset omit both BERT switches and replace `reference` with `votes` containing CU1–CU5 and C1–C6. Each entry holds three independent votes. The [category definitions](retina2cardio/review.py) follow the paper. Supply a clinician's conservative decision in `adjudicated` for any three-way tie. Agreement uses the three original votes. The summary reports counts and Fleiss' kappa separately for appropriateness and grounding because the rating scales differ.

@@ -1,6 +1,8 @@
 """Qwen3-VL decoder with ordered, externally encoded retinal patch tokens."""
 
+import json
 from pathlib import Path
+from .preprocess import correct
 
 import torch
 from PIL import Image
@@ -12,7 +14,11 @@ from .evidence import policy_prompt, sha_file
 from .inputs import validate
 
 PREPROCESS = Compose(
-    [Resize((224, 224)), ToTensor(), Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))]
+    [
+        Resize((224, 224)),
+        ToTensor(),
+        Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+    ]
 )
 
 
@@ -23,10 +29,12 @@ class RetinalBridge(nn.Module):
         self.octa = nn.Linear(width, hidden)
 
     def forward(self, views):
-        return [(role, (self.cfp if role == "CFP" else self.octa)(tokens)) for role, tokens in views]
+        return [
+            (role, (self.cfp if role == "CFP" else self.octa)(tokens)) for role, tokens in views
+        ]
 
 
-def encode_views(row, root, cfp, octa):
+def encode_views(row, root, cfp, octa, settings=None):
     validate(row)
     root = Path(root).resolve()
     views = []
@@ -36,6 +44,8 @@ def encode_views(row, root, cfp, octa):
             raise ValueError("Image source mismatch")
         encoder = cfp if view["role"] == "CFP" else octa
         with Image.open(src) as image:
+            if settings:
+                image = correct(image, view["role"], settings)
             pixels = PREPROCESS(image.convert("RGB")).unsqueeze(0)
         tokens = patch_tokens(encoder, pixels.to(next(encoder.parameters())))
         views.append((view["role"], tokens))
@@ -45,7 +55,18 @@ def encode_views(row, root, cfp, octa):
 class VLPolicy:
     """Initialize for SFT, or resume from a matched adapter and both projectors."""
 
-    def __init__(self, base, cfp, octa, root, *, adapter=None, nf4=False, train=False, sampling=False):
+    def __init__(
+        self,
+        base,
+        cfp,
+        octa,
+        root,
+        *,
+        adapter=None,
+        nf4=False,
+        train=False,
+        sampling=False,
+    ):
         from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import (
             AutoTokenizer,
@@ -53,6 +74,13 @@ class VLPolicy:
             Qwen3VLForConditionalGeneration,
         )
 
+        if adapter and (Path(adapter) / "SYNTHETIC").exists() != getattr(
+            self, "synthetic_fixture", False
+        ):
+            raise ValueError("Synthetic checkpoints are restricted to the test harness")
+        self.preprocessing = None
+        if adapter and (Path(adapter) / "preprocessing.json").is_file():
+            self.preprocessing = json.loads((Path(adapter) / "preprocessing.json").read_text())
         self.root = root
         self.nf4 = nf4
         self.sampling = sampling
@@ -62,7 +90,10 @@ class VLPolicy:
             raise ValueError("Expected retinal_bridge.pt and a Qwen3-VL adapter")
         self.tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=True)
         kwargs = dict(
-            local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa", device_map={"": 0}
+            local_files_only=True,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            device_map={"": 0},
         )
         if nf4:
             kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -74,7 +105,10 @@ class VLPolicy:
         model = Qwen3VLForConditionalGeneration.from_pretrained(base, **kwargs)
         model.requires_grad_(False)
         self.cfp, self.octa = [
-            load_backbone(path, aligned=aligned).to("cuda", torch.bfloat16).eval().requires_grad_(False)
+            load_backbone(path, aligned=aligned)
+            .to("cuda", torch.bfloat16)
+            .eval()
+            .requires_grad_(False)
             for path, aligned in [(cfp, False), (octa, True)]
         ]
         self.bridge = RetinalBridge(1024, model.config.text_config.hidden_size).cuda()
@@ -108,24 +142,33 @@ class VLPolicy:
 
     def save(self, folder):
         self.model.save_pretrained(folder, selected_adapters=["default"])
+        if getattr(self, "synthetic_fixture", False):
+            (Path(folder) / "SYNTHETIC").touch()
+        (Path(folder) / "preprocessing.json").write_text(json.dumps(self.preprocessing))
         torch.save(self.bridge.state_dict(), Path(folder) / "retinal_bridge.pt")
 
     def _text(self, s):
         ids = self.tokenizer.encode(s, add_special_tokens=False)
         return self.model.get_input_embeddings()(torch.tensor([ids], device=self.device))
 
+    def _prompt(self, stage, row, state):
+        return policy_prompt(stage, row, state)
+
     def _prefix(self, stage, row, state):
-        prompt = policy_prompt(stage, row, state)
+        prompt = self._prompt(stage, row, state)
         system = "Retinal research. " + (
             "Write a concise draft." if stage == "draft" else "Return one JSON object only."
         )
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
         rendered = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
         left, right = rendered.split("<image>", 1)
         parts = [self._text(left)]
-        views = encode_views(row, self.root, self.cfp, self.octa)
+        views = encode_views(row, self.root, self.cfp, self.octa, self.preprocessing)
         for role, tokens in self.bridge([(k, v.float()) for k, v in views]):
             parts.extend([self._text("\n" + role + "\n"), tokens.to(parts[0])])
         parts.append(self._text(right))
@@ -162,6 +205,7 @@ class VLPolicy:
             if self.sampling
             else dict(temperature=None, top_p=None, top_k=None)
         )
+        self.model.get_base_model().model.rope_deltas = None
         tokens = self.model.get_base_model().generate(
             inputs_embeds=prefix,
             attention_mask=prefix.new_ones(prefix.shape[:2], dtype=torch.long),
@@ -173,7 +217,9 @@ class VLPolicy:
         )[0]
         self.last_response_ids = tokens.tolist()
         eos = self.model.generation_config.eos_token_id
-        self.last_response_truncated = tokens[-1].item() not in ([eos] if isinstance(eos, int) else eos)
+        self.last_response_truncated = tokens[-1].item() not in (
+            [eos] if isinstance(eos, int) else eos
+        )
         return self.tokenizer.decode(tokens, skip_special_tokens=True)
 
     def __call__(self, stage, row, state):

@@ -87,6 +87,16 @@ def available_targets(row):
     }
 
 
+def bind_action(action, row):
+    """A role names exactly one supplied source. Never override a supplied digest."""
+    if action.get("action") == "acquire" and "source_sha256" not in action:
+        views = [v for v in row["views"] if v["role"] == action.get("role")]
+        if len(views) != 1:
+            raise ValueError("Requested role does not name one source")
+        return dict(action, source_sha256=views[0]["sha256"])
+    return action
+
+
 def validate_action(action, row, evidence, max_calls=3):
     if action.get("action") == "finish":
         if (
@@ -110,10 +120,16 @@ def validate_action(action, row, evidence, max_calls=3):
         raise ValueError("Invalid acquisition schema")
     if len(evidence) >= max_calls:
         raise ValueError("Acquisition budget exhausted")
-    if not all(isinstance(action[k], str) and action[k].strip() for k in ("observation_id", "question")):
+    if not all(
+        isinstance(action[k], str) and action[k].strip() for k in ("observation_id", "question")
+    ):
         raise ValueError("A report observation and a question are required")
     target = available_targets(row).get(action["target"])
-    if not target or action["role"] not in target["roles"] or action["metric"] not in target["metrics"]:
+    if (
+        not target
+        or action["role"] not in target["roles"]
+        or action["metric"] not in target["metrics"]
+    ):
         raise ValueError("Wrong target/layer/metric; RPCP is not a macular FAZ input")
     view = next((v for v in row["views"] if v["role"] == action["role"]), None)
     if view is None:
@@ -157,19 +173,22 @@ def policy_prompt(stage, row, state):
                 "unit",
                 "status",
                 "technical_gate",
-                "request",
             )
         }
         for e in state["evidence"]
     ]
+    for obs, e in zip(observations, state["evidence"]):
+        obs["observation_id"] = e["request"]["observation_id"]
+        obs["question"] = e["request"]["question"]
+        obs["roi"] = e["request"]["roi"]
     common = (
         "<image>\nOrdered supplied images: "
         + order
         + ". "
         + layer_note
+        + "CFP means color fundus photograph. OCTA layers DCP, SCP and RPCP denote deep, "
+        "superficial and radial peripapillary capillary plexuses. Comment only on supplied views. "
         + LIMITATION
-        + "\nSources: "
-        + json.dumps([{k: v[k] for k in ("role", "sha256")} for v in row["views"]])
         + "\nAvailable tools: "
         + json.dumps(state.get("available_tools", available_targets(row)))
         + "\nInitial report: "
@@ -179,38 +198,59 @@ def policy_prompt(stage, row, state):
     )
     if stage == "draft":
         return common + (
-            "\nWrite a preliminary qualitative retinal screening report. "
-            "Identify observations to verify. Do not invent measurements."
+            "\nIn two short sentences, describe image evaluability and one observation to verify. "
+            "If the images are uninterpretable, state this explicitly. Do not invent measurements "
+            "or presume normality. Maximum 60 words."
         )
     if stage == "plan":
+        previous = [request_key(e["request"]) for e in state["evidence"]]
         return common + (
-            "\nReturn ONLY JSON. Choose one clinically relevant observation to verify, "
-            'not an assumed diagnosis. Schema: {"action":"acquire","observation_id":"O1",'
-            '"question":"what visible observation needs measurement?","role":"SCP",'
-            '"source_sha256":"exact supplied hash","target":"retinal_vessels",'
-            '"metric":"predicted_vessel_area_fraction","roi":[0,0,1,1]}. '
-            "ROI is a rectangular measurement region in the original image normalized to [0,1], "
-            "not a verified valid imaging field. Allowed target/metric/role registry: "
-            + json.dumps(state.get("available_tools", available_targets(row)))
-            + ". The schema example is illustrative; select a role "
-            "actually supplied in the registry. Never change the ROI to make results abnormal. "
-            "If evidence is sufficient, unavailable, or the budget is reached, return "
-            '{"action":"finish","reason":"specific reason"}. At most three distinct requests.'
+            "\nReturn one JSON decision. Acquire evidence only for an unresolved visual question. "
+            "For acquisition provide exactly action (acquire), observation_id (e.g. O1), question "
+            "(an explicit question), role, target, metric and roi (a normalized rectangle "
+            "[x0,y0,x1,y1], full image [0,0,1,1]). Choose role, target and metric from available tools. "
+            "Do not adjust the region to make results abnormal. Remaining calls: "
+            + str(state.get("max_calls", 3) - len(previous))
+            + ". These requests were already answered and are forbidden: "
+            + json.dumps(previous)
+            + '. If no distinct question remains, finish with {"action":"finish","reason":"specific reason"}.'
         )
     if stage != "report":
         raise ValueError("Unknown policy stage")
-    return common + (
-        '\nReturn ONLY JSON: {"screening_probability":0.5,"claims":['
-        '{"observation_id":"O1","disposition":"revise","evidence_id":"E01",'
-        '"metric":"exact returned metric","value":0.12,"unit":"fraction",'
-        '"interpretation":"descriptive_only"}],"report":"four sections: Imaging findings; '
-        'Evidence; CAD screening; Limitations"}. For unmeasurable evidence use disposition '
-        '"uncertain", value null, metric and unit null. Allowed dispositions: retain/revise/remove/uncertain. '
-        "Every quantitative claim must quote an accepted evidence value exactly. "
-        "Do not claim reduced/increased/abnormal or physical units without reference/calibration. "
-        "Classification is a research screening prediction, not a diagnosis. "
-        "Keep qualitative observations separate from quantitative claims; cite [E01] in report text. "
-        "If no evidence, claims may be empty. Explain uncertainty and any correction to initial observations."
+    instructions = (
+        "Write the final report now. Return one JSON object with exactly THREE mandatory keys. "
+        "Write report FIRST as a nonempty string with four sections (Imaging findings, Evidence, "
+        "CAD screening, Limitations). Cite each tool result in the text by its actual ID in square "
+        "brackets, for example [E01]. Distinguish observations from measurements. Explain uncertainty "
+        "and any revisions. Do not infer normality or a diagnosis. screening_probability is a "
+        "research estimate from 0 to 1. claims is a list with exactly one item for every tool return."
+    )
+    if not observations:
+        return (
+            common
+            + "\n"
+            + instructions
+            + (
+                ' There are no measurements. Use {"report":"...","screening_probability":0.5,"claims":[]}. '
+                "Replace the example text and probability with your own. Never invent evidence."
+            )
+        )
+    citations = " ".join("[" + e["evidence_id"] + "]" for e in observations)
+    return (
+        common
+        + "\n"
+        + instructions
+        + (
+            " Keep the report under 100 words. Begin the report string with these literal citations: "
+            + citations
+            + ". For each claim provide exactly observation_id, disposition, evidence_id, metric, value, "
+            'unit and interpretation ("descriptive_only"). Copy IDs, metric, value and unit exactly '
+            "from tool returns. For unmeasurable evidence use disposition uncertain and null metric, "
+            "value and unit. Allowed dispositions: retain, revise, remove, uncertain. "
+            "For each retained measurement include the exact decimal value beside its citation "
+            "in the report text. Screening probability and mask fractions are different quantities. "
+            "Return one complete JSON object without markdown or instructions."
+        )
     )
 
 
@@ -235,7 +275,9 @@ def measure(action, mask, status, trace, provenance, out, *, valid_field=None, s
         independently_validated_mask=False,
         tool=provenance,
         limitation=LIMITATION,
-        measurement_scope="whole_image_grid" if action["roi"] == [0, 0, 1, 1] else "rectangular_ROI",
+        measurement_scope="whole_image_grid"
+        if action["roi"] == [0, 0, 1, 1]
+        else "rectangular_ROI",
         corrected=False,
         mask_sha256=None,
         mask_steps=[],
@@ -307,7 +349,8 @@ def measure(action, mask, status, trace, provenance, out, *, valid_field=None, s
         result["technical_gate"] = gate or (None if status == "accepted" else status)
         if result["technical_gate"] is None:
             result.update(
-                value=float((mask & roi).sum() / roi.sum()), foreground_pixels=int((mask & roi).sum())
+                value=float((mask & roi).sum() / roi.sum()),
+                foreground_pixels=int((mask & roi).sum()),
             )
             if action["target"] == "faz" and scan_mm is not None:
                 if len(scan_mm) != 2 or not all(
@@ -343,7 +386,9 @@ def measure(action, mask, status, trace, provenance, out, *, valid_field=None, s
                     result["value"] = float(center.sum() / roi.sum())
                 elif action["metric"] == "skeleton_over_diagonal":
                     diagonal = math.hypot(bounds[2] - bounds[0], bounds[3] - bounds[1])
-                    result.update(value=float(center.sum() / diagonal), unit="dimensionless_pixel_grid")
+                    result.update(
+                        value=float(center.sum() / diagonal), unit="dimensionless_pixel_grid"
+                    )
                 else:
                     result.update(
                         value=float((2 * distance_transform_edt(mask))[center].mean()),
@@ -351,7 +396,9 @@ def measure(action, mask, status, trace, provenance, out, *, valid_field=None, s
                     )
             elif action["metric"] == "predicted_faz_perimeter_over_sqrt_area":
                 padded = np.pad(mask.astype(np.int8), 1)
-                perimeter = np.abs(np.diff(padded, axis=0)).sum() + np.abs(np.diff(padded, axis=1)).sum()
+                perimeter = (
+                    np.abs(np.diff(padded, axis=0)).sum() + np.abs(np.diff(padded, axis=1)).sum()
+                )
                 result.update(
                     value=float(perimeter / np.sqrt(mask.sum())), unit="dimensionless_pixel_grid"
                 )
@@ -434,7 +481,8 @@ def run_episode(row, policy, backend, output, max_calls=3, tools=None):
         turn = dict(stage=stage, state=copy.deepcopy(state), raw=raw)
         if hasattr(policy, "last_response_ids"):
             turn.update(
-                response_ids=list(policy.last_response_ids), truncated=policy.last_response_truncated
+                response_ids=list(policy.last_response_ids),
+                truncated=policy.last_response_truncated,
             )
         turns.append(turn)
 
@@ -455,7 +503,7 @@ def run_episode(row, policy, backend, output, max_calls=3, tools=None):
         raw = policy("plan", row, copy.deepcopy(state))
         record("plan", raw)
         try:
-            action = decode(raw)
+            action = bind_action(decode(raw), row)
             validate_action(action, row, state["evidence"], max_calls)
             if action["action"] == "acquire" and action["role"] not in catalog.get(
                 action["target"], {}
@@ -508,6 +556,7 @@ def run_episode(row, policy, backend, output, max_calls=3, tools=None):
         stop_reason=stop,
         draft=state["draft"],
         invalid_actions=invalid,
+        synthetic_fixture=getattr(policy, "synthetic_fixture", False),
         clinical_quality_verified=False,
         labels_loaded=False,
         actual_optimizer_update=False,
