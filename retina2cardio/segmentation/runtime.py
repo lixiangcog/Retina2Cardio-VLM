@@ -183,7 +183,7 @@ def response_prefix(tokens, eos):
 
 
 class NativeActor:
-    def __init__(self, checkpoint, max_response=1300, rank=16, sampling_micro_batch=1, adapter=None):
+    def __init__(self, checkpoint, max_response=1300, rank=16, sampling_micro_batch=1, adapter=None, inference=False):
         import torch
         from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
         from transformers import (AutoConfig, AutoProcessor, BitsAndBytesConfig,
@@ -205,15 +205,21 @@ class NativeActor:
             checkpoint, local_files_only=True, dtype=torch.bfloat16,
             quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                 bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True),
-            device_map={"": 0}, attn_implementation="sdpa")
-        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True,
-                                              gradient_checkpointing_kwargs={"use_reentrant": False})
+            device_map="balanced" if inference and torch.cuda.device_count()>1 else {"":0},
+            attn_implementation="sdpa")
+        # Sharded inference keeps non-quantized layers in BF16. The training helper
+        # would promote whole embedding tables to FP32 and enable gradients.
+        if inference and torch.cuda.device_count() > 1:
+            base.requires_grad_(False)
+        else:
+            base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=True,
+                                                  gradient_checkpointing_kwargs={"use_reentrant": False})
         # Avoid adapting the vision encoder and avoid a second 7B reference copy.
         targets = [name for name, _ in base.named_modules()
                    if "language_model.layers." in name and name.endswith(("q_proj", "k_proj", "v_proj", "o_proj"))]
         if not targets:
             raise ValueError("Native language attention modules not found")
-        self.model = (PeftModel.from_pretrained(base, adapter, is_trainable=True)
+        self.model = (PeftModel.from_pretrained(base, adapter, is_trainable=not inference)
             if adapter else get_peft_model(base, LoraConfig(r=rank, lora_alpha=rank*2,
                 lora_dropout=0., target_modules=targets, task_type="CAUSAL_LM", bias="none")))
         self.model.config.use_cache = False
@@ -221,6 +227,12 @@ class NativeActor:
             if isinstance(module, torch.nn.Dropout):
                 module.p = 0.
         self.model.eval()
+        if inference:
+            if not adapter:
+                raise ValueError("A trained controller is required for inference")
+            self.model.requires_grad_(False)
+            self.parameters=[]
+            return
         self.parameters = [p for p in self.model.parameters() if p.requires_grad]
         if not self.parameters:
             raise ValueError("No policy parameters are trainable")

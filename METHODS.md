@@ -11,6 +11,20 @@ The report decoder consumes external retinal embeddings in view order, with expl
 
 The default report path uses one GPU in BF16. Select physical devices with `--report-gpus 0 --tool-gpu 1`. The tools can share the report GPU if memory permits. With bitsandbytes installed, `--nf4` enables a reduced-memory test or training run. Record this setting with the checkpoint.
 
+## Native inference
+
+`python -m retina2cardio.agent` sends the original views and role names through the native Qwen3-VL vision processor. It accepts a plain image request without clinical text, labels, existing measurements or teacher reports. This path does not load the retinal bridge or the screening adapter. Its output is an English research report. It cannot establish the performance of the trained screening model.
+
+Use a trusted local deployment and specify exactly one execution mode.
+
+- `--tool-gpu 1` starts a fresh specialist process for each call. Supply a live registry without returned masks. Use the controller profiles `cfp_crop_recheck`, `octa_native_sam2` and `octa_faz_native_sam2` below as applicable. For older RetSAM deployments, `trained_CFP_implementation` points to a trusted training source tree with `package_root` and `utility_source_sha256`. The runtime checks the recorded implementation hashes and tool provenance before prediction.
+- `--stored-masks` requires a separate registry containing per-source `returned_masks` with `tool_return_path` and `tool_return_sha256`. This mode verifies historical controller receipts and measures the stored masks again. It never counts as fresh segmentation.
+- Set `CUDA_VISIBLE_DEVICES` for the report process. Both GPU lists accept comma-separated physical indices for sharding. Use `--nf4` to quantize the report base. Specialist controllers use NF4. Record device layout and precision when comparing results.
+
+The model drafts observations, sees only functions with eligible views, and may request vessel or FAZ area. Every call returns a percentage of the analysis region or an inconclusive status. Each new decision sees earlier returns. The three-call limit is a ceiling. The final generation uses prose, with one sentence per cited result to allow automated checks. If a citation check fails, the model gets one revision with the original evidence. The raw first attempt and errors remain available. Unresolved errors fail the command.
+
+Supply the same registry, root and ordered requests to `retina2cardio.verify_agent`. It checks the recorded call sequence, controller outputs, mask and ROI hashes, recomputed pixel fractions, view codes, citations and final text. It accepts a legitimate early stop, including a report with no measurements. Inspect the call and acceptance counts separately. Verification cannot establish mask anatomy, qualitative findings, clinical relevance or whether another run will choose the same tools. Keep all run directories private.
+
 ## Local checks
 
 The first command runs an update on synthetic images using local base and retinal weights. It saves and reloads temporary parameters, checks the frozen reference and exercises short generation calls. It does not require the study adapter. The two specialist checks are optional.

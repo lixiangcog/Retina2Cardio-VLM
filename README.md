@@ -22,12 +22,28 @@ python -m retina2cardio.verify runs/study
 
 ## Run one case
 
-Use matched views of one eye. Set the paths below to local weights, a trained report adapter with retinal projectors and a specialist registry.
+Use matched views of one eye. Set `BASE` to local Qwen3-VL-8B-Instruct weights and `REGISTRY` to a private specialist registry.
 
 ```bash
 python -m retina2cardio.request --root images --output request.json \
   --cfp cfp.png --dcp dcp.png --scp scp.png --rpcp rpcp.png
+```
 
+For a free-text report, the native model chooses one measurement at a time and can stop early. This mode needs trained specialists and produces no CAD probability.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m retina2cardio.agent --base "$BASE" \
+  --requests request.json --image-root images --registry "$REGISTRY" \
+  --tool-gpu 1 --output live
+python -m retina2cardio.verify_agent live --requests request.json \
+  --image-root images --registry "$REGISTRY"
+```
+
+Read `live/1/episode.json` for the report, decisions and evidence. See [native inference](METHODS.md#native-inference) for verification limits.
+
+For the trained screening model, supply the matching retinal encoders, projectors and report adapter.
+
+```bash
 python -m retina2cardio --request request.json --image-root images \
   --base "$BASE" --cfp "$CFP" --octa "$OCTA" --checkpoint "$ADAPTER" \
   --registry "$REGISTRY" --output run

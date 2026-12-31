@@ -108,18 +108,24 @@ class SpecialistBackend:
                     or validation.get("target") != action["target"]
                 ):
                     raise ValueError("Validation receipt does not cover this adapter")
-            tool = create_tool(
-                SimpleNamespace(
-                    tool_profile=profile,
-                    cfp_runtime=entry.get("cfp_runtime"),
-                    octa_runtime=entry.get("octa_runtime"),
-                    sam_checkpoint=entry.get("sam_checkpoint"),
-                ),
-                Path(output).parent / (Path(output).name + "_tool_cache"),
-            )
+            cache = Path(output).parent / (Path(output).name + "_tool_cache")
+            if entry.get("trained_CFP_implementation"):
+                from .trained_cfp import trained_cfp
+
+                tool = trained_cfp(entry, run, cache)
+            else:
+                tool = create_tool(
+                    SimpleNamespace(
+                        tool_profile=profile,
+                        cfp_runtime=entry.get("cfp_runtime"),
+                        octa_runtime=entry.get("octa_runtime"),
+                        sam_checkpoint=entry.get("sam_checkpoint"),
+                    ),
+                    cache,
+                )
             if tool.provenance != run["mask_tool"]:
                 raise ValueError("Frozen specialist differs from policy training")
-            actor = NativeActor(entry["actor"], adapter=str(ck))
+            actor = NativeActor(entry["actor"], adapter=str(ck), inference=True)
             self.instances[key] = (
                 actor,
                 tool,
