@@ -248,15 +248,34 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Local research inputs and checkpoints
-*.safetensors
-*.pt
-*.pth
+# Local studies and runtime artifacts
 *.ckpt
-*.bin
-*.npy
-*.npz
+*.json
 *.jsonl
-episode.json
-measurement.json
-private/
+*.log.*
+*.out
+*.err
+*.ipynb
+*.wandb
+logs/
+results/
+experiments/
+artifacts/
+predictions/
+reports/
+lightning_logs/
+wandb/
+mlruns/
+tensorboard/
+events.out.tfevents.*
+
+# Private checks and experiment utilities
+/tests/
+test_*.py
+*_test.py
+/METHODS.md
+/retina2cardio/external.py
+/retina2cardio/review.py
+/retina2cardio/screening.py
+/retina2cardio/verify.py
+/retina2cardio/verify_agent.py

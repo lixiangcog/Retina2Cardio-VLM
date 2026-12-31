@@ -1,38 +1,25 @@
 # Retina2Cardio-VLM
 
-Qwen3-VL uses color fundus photography (CFP) and OCT angiography (OCTA) for coronary artery disease screening. It can [call retinal tools and generate a report](METHODS.md#native-inference).
+## Abstract
 
-## Quick check
+Retina2Cardio-VLM combines color fundus photography (CFP) and optical coherence tomography angiography (OCTA) to support coronary artery disease screening. It aligns OCTA features from each retinal layer with vascular biomarkers through contrastive learning and integrates them with retinal morphology from CFP. To check its preliminary findings, the model calls segmentation tools and revises the report using measurements that clinicians can trace to the source images and masks.
 
-Use Python 3.10+ with PyTorch. These offline tests use synthetic inputs.
+## Installation
 
 ```bash
+python3.10 -m venv .venv
+source .venv/bin/activate
 python -m pip install -e '.[model,agent]'
-python -m unittest discover -s tests -v
 ```
 
-## Train and evaluate
-
-See [METHODS.md](METHODS.md) for study configuration, weights and GPU checks.
+## Training
 
 ```bash
-python -m retina2cardio.workflow study.json
-python -m retina2cardio.verify runs/study
+python -m retina2cardio train --data data --weights weights --output runs/model
 ```
 
-## Run one case
-
-Use matched views of one eye and set the model and registry paths as described in [Local models](METHODS.md#local-models).
+## Testing
 
 ```bash
-python -m retina2cardio.request --root images --output request.json \
-  --cfp cfp.png --dcp dcp.png --scp scp.png --rpcp rpcp.png
-
-python -m retina2cardio --request request.json --image-root images \
-  --base "$BASE" --cfp "$CFP" --octa "$OCTA" --checkpoint "$ADAPTER" \
-  --registry "$REGISTRY" --output run
+python -m retina2cardio test --run runs/model
 ```
-
-See `run/episode.json` for the report, tool calls and screening probability.
-
-Patient data, trained study adapters and third-party weights are not included. Research use only.

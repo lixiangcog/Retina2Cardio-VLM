@@ -80,7 +80,8 @@ def group_train(policy, train, specs, backend, dest, cfg, judge=None):
     return steps
 
 
-def run(cfg, policy_class=VLPolicy, judge=None):
+def train(cfg, policy_class=VLPolicy, judge=None):
+    """Train and save the final adapter without opening held-out labels."""
     seed = cfg.get("seed", 0)
     random.seed(seed)
     torch.manual_seed(seed)
@@ -107,6 +108,7 @@ def run(cfg, policy_class=VLPolicy, judge=None):
         for s in specs.values()
     ):
         raise ValueError("Exactly one supervised row per training participant required")
+    registry_hash = sha_file(cfg["registry"])
     registry = decode(Path(cfg["registry"]).read_text())
     backend = SpecialistBackend(root, registry, out)
     dump(
@@ -138,19 +140,16 @@ def run(cfg, policy_class=VLPolicy, judge=None):
     dump(out / "sft_updates.json", updates)
     clear()
 
-    def load(path, training):
-        return policy_class(
-            args.base,
-            args.cfp,
-            args.octa,
-            root,
-            adapter=str(path),
-            nf4=args.nf4,
-            train=training,
-            sampling=training,
-        )
-
-    policy = load(out / "sft", True)
+    policy = policy_class(
+        args.base,
+        args.cfp,
+        args.octa,
+        root,
+        adapter=str(out / "sft"),
+        nf4=args.nf4,
+        train=True,
+        sampling=True,
+    )
     refs = {k: v for k, v in policy.model.named_parameters() if ".reference." in k}
     if not refs or any(v.requires_grad for v in refs.values()):
         raise ValueError("Missing or trainable SFT reference")
@@ -181,7 +180,68 @@ def run(cfg, policy_class=VLPolicy, judge=None):
     ):
         raise ValueError("Expected a changed adapter and frozen projector")
     dump(out / "checkpoints.json", hashes)
-    policy = load(out / "final", False)
+    summary = dict(
+        train=len(train),
+        sft_steps=len(updates),
+        grpo_steps=steps,
+        peak_mib=torch.cuda.max_memory_allocated() // 2**20,
+    )
+    dump(
+        out / "trained.json",
+        dict(
+            summary=summary,
+            registry_sha256=registry_hash,
+            files={
+                name: sha_file(out / name)
+                for name in ("run.json", "split.json", "checkpoints.json")
+            },
+        ),
+    )
+    return out
+
+
+def evaluate_run(run, output=None, policy_class=VLPolicy):
+    """Reload a completed training run and predict on its original held-out split."""
+    run = Path(run).resolve()
+    trained = decode((run / "trained.json").read_text())
+    for name in ("run.json", "split.json", "checkpoints.json"):
+        if sha_file(run / name) != trained["files"][name]:
+            raise ValueError(f"Training metadata changed: {name}")
+    meta = decode((run / "run.json").read_text())
+    cfg = meta["config"]
+    synthetic = meta["synthetic_fixture"]
+    if synthetic != getattr(policy_class, "synthetic_fixture", False):
+        raise ValueError("Incompatible checkpoint and policy")
+    hashes = decode((run / "checkpoints.json").read_text())
+    for name, digest in hashes.items():
+        if (name == "aligned.pt" or name.startswith("final/")) and sha_file(run / name) != digest:
+            raise ValueError(f"Trained model changed: {name}")
+    if sha_file(cfg["registry"]) != trained["registry_sha256"]:
+        raise ValueError("Tool registry changed since training")
+    root = Path(cfg["image_root"]).resolve()
+    splits = cohort(root, records(cfg["images"]))
+    if decode((run / "split.json").read_text()) != {
+        s: {k: source_key(r) for k, r in part.items()} for s, part in splits.items()
+    }:
+        raise ValueError("Study split or source images changed")
+    out = run if output is None else Path(output).resolve()
+    if out != run:
+        out.mkdir(parents=True, exist_ok=False)
+    elif any(
+        (out / name).exists()
+        for name in ("predictions", "predictions.csv", "metrics.json", "complete.json")
+    ):
+        raise ValueError("Evaluation already started. Provide a fresh --output directory.")
+    registry = decode(Path(cfg["registry"]).read_text())
+    backend = SpecialistBackend(root, registry, out)
+    policy = policy_class(
+        cfg["base"],
+        cfg["cfp"],
+        run / "aligned.pt",
+        root,
+        adapter=str(run / "final"),
+        nf4=cfg.get("nf4", False),
+    )
     predictions = {}
     for i, (key, row) in enumerate(splits["test"].items()):
         predictions[key] = run_episode(
@@ -203,17 +263,16 @@ def run(cfg, policy_class=VLPolicy, judge=None):
         out,
         synthetic=synthetic,
     )
-    result = dict(
-        synthetic_fixture=synthetic,
-        train=len(train),
-        held_out=scores["n"],
-        sft_steps=len(updates),
-        grpo_steps=steps,
-        peak_mib=torch.cuda.max_memory_allocated() // 2**20,
-    )
+    result = dict(trained["summary"], synthetic_fixture=synthetic, held_out=scores["n"])
+    result["peak_mib"] = max(result["peak_mib"], torch.cuda.max_memory_allocated() // 2**20)
     dump(out / "complete.json", result)
-    print(json.dumps(result), flush=True)
+    print(json.dumps(scores), flush=True)
     return result
+
+
+def run(cfg, policy_class=VLPolicy, judge=None):
+    out = train(cfg, policy_class, judge)
+    return evaluate_run(out, policy_class=policy_class)
 
 
 def main():
