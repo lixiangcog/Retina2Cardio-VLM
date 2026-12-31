@@ -11,9 +11,23 @@ The report decoder consumes external retinal embeddings in view order, with expl
 
 The default report path uses one GPU in BF16. Select physical devices with `--report-gpus 0 --tool-gpu 1`. The tools can share the report GPU if memory permits. With bitsandbytes installed, `--nf4` enables a reduced-memory test or training run. Record this setting with the checkpoint.
 
+For the trained screening ablation, replace `--registry "$REGISTRY"` with `--no-tools` in the [single-case command](README.md#run-one-case).
+
 ## Native inference
 
 `python -m retina2cardio.agent` sends the original views and role names through the native Qwen3-VL vision processor. It accepts a plain image request without clinical text, labels, existing measurements or teacher reports. This path does not load the retinal bridge or the screening adapter. Its output is an English research report. It cannot establish the performance of the trained screening model.
+
+Build `request.json` with the [single-case command](README.md#run-one-case). For a free-text report without a CAD probability, use the local base model and trained specialists.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m retina2cardio.agent --base "$BASE" \
+  --requests request.json --image-root images --registry "$REGISTRY" \
+  --tool-gpu 1 --output live
+python -m retina2cardio.verify_agent live --requests request.json \
+  --image-root images --registry "$REGISTRY"
+```
+
+Read `live/1/episode.json` for the report, decisions and evidence.
 
 Use a trusted local deployment and specify exactly one execution mode.
 
